@@ -433,6 +433,122 @@ function mps_slice_dim(graph, tensor, dim::Int, start::Int, len::Int, name::Stri
     return wrap_tensor(obj)
 end
 
+"""Gather-ND — gatherNDWithUpdatesTensor:indicesTensor:batchDimensions:name:
+result[i...] = updates[indices[i..., :]..., trailing...] — the last axis of
+`indices` holds coordinate vectors into the leading dims of `updates`."""
+function mps_gather_nd(graph, updates, indices, batch_dims::Int, name::String)
+    obj = @objc [
+        graph::id{Metal.MPSGraphs.MPSGraph} gatherNDWithUpdatesTensor:(updates::id{Metal.MPSGraphs.MPSGraphTensor})
+        indicesTensor:(indices::id{Metal.MPSGraphs.MPSGraphTensor})
+        batchDimensions:(UInt(batch_dims)::UInt)
+        name:(name::id{NSString})
+    ]::id{Metal.MPSGraphs.MPSGraphTensor}
+    return wrap_tensor(obj)
+end
+
+"""Element-wise floor — floorWithTensor:name:"""
+function mps_floor(graph, tensor, name::String)
+    obj = @objc [
+        graph::id{Metal.MPSGraphs.MPSGraph} floorWithTensor:(tensor::id{Metal.MPSGraphs.MPSGraphTensor})
+        name:(name::id{NSString})
+    ]::id{Metal.MPSGraphs.MPSGraphTensor}
+    return wrap_tensor(obj)
+end
+
+"""Element-wise power — powerWithPrimaryTensor:secondaryTensor:name:"""
+function mps_power(graph, primary, secondary, name::String)
+    obj = @objc [
+        graph::id{Metal.MPSGraphs.MPSGraph} powerWithPrimaryTensor:(primary::id{Metal.MPSGraphs.MPSGraphTensor})
+        secondaryTensor:(secondary::id{Metal.MPSGraphs.MPSGraphTensor})
+        name:(name::id{NSString})
+    ]::id{Metal.MPSGraphs.MPSGraphTensor}
+    return wrap_tensor(obj)
+end
+
+"""Minimum of two tensors (element-wise)"""
+function mps_minimum(graph, primary, secondary, name::String)
+    obj = @objc [
+        graph::id{Metal.MPSGraphs.MPSGraph} minimumWithPrimaryTensor:(primary::id{Metal.MPSGraphs.MPSGraphTensor})
+        secondaryTensor:(secondary::id{Metal.MPSGraphs.MPSGraphTensor})
+        name:(name::id{NSString})
+    ]::id{Metal.MPSGraphs.MPSGraphTensor}
+    return wrap_tensor(obj)
+end
+
+"""Ternary select — selectWithPredicateTensor:truePredicateTensor:falsePredicateTensor:name:"""
+function mps_select(graph, predicate, on_true, on_false, name::String)
+    obj = @objc [
+        graph::id{Metal.MPSGraphs.MPSGraph} selectWithPredicateTensor:(predicate::id{Metal.MPSGraphs.MPSGraphTensor})
+        truePredicateTensor:(on_true::id{Metal.MPSGraphs.MPSGraphTensor})
+        falsePredicateTensor:(on_false::id{Metal.MPSGraphs.MPSGraphTensor})
+        name:(name::id{NSString})
+    ]::id{Metal.MPSGraphs.MPSGraphTensor}
+    return wrap_tensor(obj)
+end
+
+"""Element-wise comparison returning a Bool tensor. `direction` follows the
+StableHLO comparison_direction values: EQ, NE, GE, GT, LE, LT."""
+function mps_compare(graph, lhs, rhs, direction::String, name::String)
+    obj = if direction == "EQ"
+        @objc [
+            graph::id{Metal.MPSGraphs.MPSGraph} equalWithPrimaryTensor:(lhs::id{Metal.MPSGraphs.MPSGraphTensor})
+            secondaryTensor:(rhs::id{Metal.MPSGraphs.MPSGraphTensor})
+            name:(name::id{NSString})
+        ]::id{Metal.MPSGraphs.MPSGraphTensor}
+    elseif direction == "NE"
+        @objc [
+            graph::id{Metal.MPSGraphs.MPSGraph} notEqualWithPrimaryTensor:(lhs::id{Metal.MPSGraphs.MPSGraphTensor})
+            secondaryTensor:(rhs::id{Metal.MPSGraphs.MPSGraphTensor})
+            name:(name::id{NSString})
+        ]::id{Metal.MPSGraphs.MPSGraphTensor}
+    elseif direction == "GE"
+        @objc [
+            graph::id{Metal.MPSGraphs.MPSGraph} greaterThanOrEqualToWithPrimaryTensor:(lhs::id{Metal.MPSGraphs.MPSGraphTensor})
+            secondaryTensor:(rhs::id{Metal.MPSGraphs.MPSGraphTensor})
+            name:(name::id{NSString})
+        ]::id{Metal.MPSGraphs.MPSGraphTensor}
+    elseif direction == "GT"
+        @objc [
+            graph::id{Metal.MPSGraphs.MPSGraph} greaterThanWithPrimaryTensor:(lhs::id{Metal.MPSGraphs.MPSGraphTensor})
+            secondaryTensor:(rhs::id{Metal.MPSGraphs.MPSGraphTensor})
+            name:(name::id{NSString})
+        ]::id{Metal.MPSGraphs.MPSGraphTensor}
+    elseif direction == "LE"
+        @objc [
+            graph::id{Metal.MPSGraphs.MPSGraph} lessThanOrEqualToWithPrimaryTensor:(lhs::id{Metal.MPSGraphs.MPSGraphTensor})
+            secondaryTensor:(rhs::id{Metal.MPSGraphs.MPSGraphTensor})
+            name:(name::id{NSString})
+        ]::id{Metal.MPSGraphs.MPSGraphTensor}
+    elseif direction == "LT"
+        @objc [
+            graph::id{Metal.MPSGraphs.MPSGraph} lessThanWithPrimaryTensor:(lhs::id{Metal.MPSGraphs.MPSGraphTensor})
+            secondaryTensor:(rhs::id{Metal.MPSGraphs.MPSGraphTensor})
+            name:(name::id{NSString})
+        ]::id{Metal.MPSGraphs.MPSGraphTensor}
+    else
+        error("Unsupported comparison_direction: $direction")
+    end
+    return wrap_tensor(obj)
+end
+
+"""Cast tensor to a different element type (real dtype conversion)."""
+function mps_cast(graph, tensor, to_dtype::DataType, name::String)
+    return Metal.MPSGraphs.castTensor(graph, tensor, to_dtype, name)
+end
+
+"""Max-pooling 2D gradient — maxPooling2DGradientWithGradientTensor:sourceTensor:descriptor:name:
+Routes `gradient` (shape of the pooled output) back to the positions of the
+window maxima in `source` (shape of the pooling input)."""
+function mps_max_pooling2d_gradient(graph, gradient, source, descriptor, name::String)
+    obj = @objc [
+        graph::id{Metal.MPSGraphs.MPSGraph} maxPooling2DGradientWithGradientTensor:(gradient::id{Metal.MPSGraphs.MPSGraphTensor})
+        sourceTensor:(source::id{Metal.MPSGraphs.MPSGraphTensor})
+        descriptor:(descriptor::id{Metal.MPSGraphs.MPSGraphPooling2DOpDescriptor})
+        name:(name::id{NSString})
+    ]::id{Metal.MPSGraphs.MPSGraphTensor}
+    return wrap_tensor(obj)
+end
+
 """
     julia_to_mps_dtype(dtype::DataType) -> DataType
 

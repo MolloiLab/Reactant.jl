@@ -65,10 +65,13 @@ steps:
               Pkg.activate("metal_test_env")
               Pkg.develop([PackageSpec(path="."), PackageSpec(path="lib/ReactantCore")])
               Pkg.add(name="Metal", version="1.10")
-              Pkg.add(["Enzyme", "Lux", "Random", "Test"])'
+              Pkg.add(["Enzyme", "Lux", "Optimisers", "Random", "Test"])'
 
           julia --project=metal_test_env --code-coverage=user -e 'println("--- :julia: Run Metal plugin tests")
               include("test/plugins/metal.jl")'
+
+          julia --project=metal_test_env --code-coverage=user -e 'println("--- :julia: Run Metal 3D UNet tests")
+              include("test/plugins/metal_unet.jl")'
         agents:
           queue: "metal"
         env:

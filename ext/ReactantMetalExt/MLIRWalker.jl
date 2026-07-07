@@ -231,8 +231,108 @@ end
 
 function handle_convert(ctx, op)
     input = ctx.value_map[IR.operand(op, 1)]
-    # Identity for now — proper castTensor to be added in METAL-112
-    result = Metal.MPSGraphs.identityWithTensor(ctx.graph, input, "convert_$(ctx.op_count)")
+    _, in_dtype = get_type_info(IR.operand(op, 1))
+    _, out_dtype = get_type_info(IR.result(op, 1))
+    in_mps = julia_to_mps_dtype(in_dtype)
+    out_mps = julia_to_mps_dtype(out_dtype)
+    result = if in_mps == out_mps
+        # No-op cast after MPS type folding (e.g. F64→F32 downcast already applied)
+        Metal.MPSGraphs.identityWithTensor(ctx.graph, input, "convert_$(ctx.op_count)")
+    else
+        mps_cast(ctx.graph, input, out_mps, "convert_$(ctx.op_count)")
+    end
+    return ctx.value_map[IR.result(op, 1)] = result
+end
+
+"""
+    handle_gather(ctx, op)
+
+Translate `stablehlo.gather` to MPSGraph gatherND. Only the canonical
+"pointwise-ND-index" pattern is supported (what the upsampling lowerings
+emit): the last indices axis holds coordinate vectors into the leading k
+operand dims, those k dims are collapsed, and the remaining operand dims are
+taken whole as trailing offset dims.
+"""
+function handle_gather(ctx, op)
+    operand = ctx.value_map[IR.operand(op, 1)]
+    indices = ctx.value_map[IR.operand(op, 2)]
+
+    operand_shape, _ = get_type_info(IR.operand(op, 1))
+    indices_shape, _ = get_type_info(IR.operand(op, 2))
+    rank_op = length(operand_shape)
+    rank_idx = length(indices_shape)
+
+    dnums = IR.getattr(op, "dimension_numbers")
+    k = Int(indices_shape[end])  # coordinate vector length
+    index_vector_dim = Int(API.stablehloGatherDimensionNumbersGetIndexVectorDim(dnums))
+    n_sim = Int(API.stablehloGatherDimensionNumbersGetStartIndexMapSize(dnums))
+    start_index_map = [
+        Int(API.stablehloGatherDimensionNumbersGetStartIndexMapElem(dnums, i)) for
+        i in 0:(n_sim - 1)
+    ]
+    n_csd = Int(API.stablehloGatherDimensionNumbersGetCollapsedSliceDimsSize(dnums))
+    collapsed = [
+        Int(API.stablehloGatherDimensionNumbersGetCollapsedSliceDimsElem(dnums, i)) for
+        i in 0:(n_csd - 1)
+    ]
+    slice_sizes_attr = IR.getattr(op, "slice_sizes")
+    slice_sizes = [Int64(slice_sizes_attr[i]) for i in 0:(length(slice_sizes_attr) - 1)]
+
+    # Restricted pattern: coordinates index the leading k dims (collapsed),
+    # remaining dims are full slices.
+    ok =
+        index_vector_dim == rank_idx - 1 &&
+        start_index_map == collect(0:(k - 1)) &&
+        collapsed == collect(0:(k - 1)) &&
+        slice_sizes[1:k] == ones(Int, k) &&
+        slice_sizes[(k + 1):end] == operand_shape[(k + 1):rank_op]
+    if !ok
+        error(
+            "Unsupported stablehlo.gather pattern (only leading-dim gatherND is " *
+            "implemented): index_vector_dim=$index_vector_dim, " *
+            "start_index_map=$start_index_map, collapsed_slice_dims=$collapsed, " *
+            "slice_sizes=$slice_sizes, operand_shape=$operand_shape",
+        )
+    end
+
+    result = mps_gather_nd(ctx.graph, operand, indices, 0, "gather_$(ctx.op_count)")
+    return ctx.value_map[IR.result(op, 1)] = result
+end
+
+function handle_floor(ctx, op)
+    input = ctx.value_map[IR.operand(op, 1)]
+    result = mps_floor(ctx.graph, input, "floor_$(ctx.op_count)")
+    return ctx.value_map[IR.result(op, 1)] = result
+end
+
+function handle_power(ctx, op)
+    lhs = ctx.value_map[IR.operand(op, 1)]
+    rhs = ctx.value_map[IR.operand(op, 2)]
+    result = mps_power(ctx.graph, lhs, rhs, "power_$(ctx.op_count)")
+    return ctx.value_map[IR.result(op, 1)] = result
+end
+
+function handle_minimum(ctx, op)
+    lhs = ctx.value_map[IR.operand(op, 1)]
+    rhs = ctx.value_map[IR.operand(op, 2)]
+    result = mps_minimum(ctx.graph, lhs, rhs, "minimum_$(ctx.op_count)")
+    return ctx.value_map[IR.result(op, 1)] = result
+end
+
+function handle_compare(ctx, op)
+    lhs = ctx.value_map[IR.operand(op, 1)]
+    rhs = ctx.value_map[IR.operand(op, 2)]
+    dir_attr = IR.getattr(op, "comparison_direction")
+    direction = String(API.stablehloComparisonDirectionAttrGetValue(dir_attr))
+    result = mps_compare(ctx.graph, lhs, rhs, direction, "compare_$(ctx.op_count)")
+    return ctx.value_map[IR.result(op, 1)] = result
+end
+
+function handle_select(ctx, op)
+    pred = ctx.value_map[IR.operand(op, 1)]
+    on_true = ctx.value_map[IR.operand(op, 2)]
+    on_false = ctx.value_map[IR.operand(op, 3)]
+    result = mps_select(ctx.graph, pred, on_true, on_false, "select_$(ctx.op_count)")
     return ctx.value_map[IR.result(op, 1)] = result
 end
 
@@ -322,7 +422,7 @@ function handle_dot_general(ctx, op)
     rhs = ctx.value_map[IR.operand(op, 2)]
 
     dnums_attr = IR.getattr(op, "dot_dimension_numbers")
-    lhs_contract, rhs_contract = if dnums_attr !== nothing
+    lhs_contract, rhs_contract, lhs_batch, rhs_batch = if dnums_attr !== nothing
         n_lc = Int(API.stablehloDotDimensionNumbersGetLhsContractingDimensionsSize(dnums_attr))
         lc = [
             Int(
@@ -341,9 +441,21 @@ function handle_dot_general(ctx, op)
                 ),
             ) for i in 0:(n_rc - 1)
         ]
-        lc, rc
+        n_lb = Int(API.stablehloDotDimensionNumbersGetLhsBatchingDimensionsSize(dnums_attr))
+        lb = [
+            Int(
+                API.stablehloDotDimensionNumbersGetLhsBatchingDimensionsElem(dnums_attr, i),
+            ) for i in 0:(n_lb - 1)
+        ]
+        n_rb = Int(API.stablehloDotDimensionNumbersGetRhsBatchingDimensionsSize(dnums_attr))
+        rb = [
+            Int(
+                API.stablehloDotDimensionNumbersGetRhsBatchingDimensionsElem(dnums_attr, i),
+            ) for i in 0:(n_rb - 1)
+        ]
+        lc, rc, lb, rb
     else
-        [1], [0]  # default: standard matmul
+        [1], [0], Int[], Int[]  # default: standard matmul
     end
 
     lhs_ir_shape, _ = get_type_info(IR.operand(op, 1))
@@ -354,9 +466,13 @@ function handle_dot_general(ctx, op)
     rhs_ndim = length(rhs_ir_shape)
     name = "matmul_$(ctx.op_count)"
 
-    # Use general reshape+matmul path when contracting >1 dim or rank>2
+    # Use general reshape+matmul path when contracting >1 dim, rank>2, or batched
     needs_general =
-        length(lhs_contract) > 1 || length(rhs_contract) > 1 || lhs_ndim > 2 || rhs_ndim > 2
+        length(lhs_contract) > 1 ||
+        length(rhs_contract) > 1 ||
+        lhs_ndim > 2 ||
+        rhs_ndim > 2 ||
+        !isempty(lhs_batch)
 
     if !needs_general
         # Simple 2D matmul (existing behavior preserved)
@@ -388,40 +504,48 @@ function handle_dot_general(ctx, op)
         return nothing
     end
 
-    # General path: multi-contracting dims or rank>2.
-    # Reshape both tensors to 2D then use standard matmul.
-    lhs_outer = [i for i in 0:(lhs_ndim - 1) if !(i in lhs_contract)]
-    rhs_outer = [i for i in 0:(rhs_ndim - 1) if !(i in rhs_contract)]
-    lhs_outer_size = isempty(lhs_outer) ? 1 : prod(lhs_ir_shape[d + 1] for d in lhs_outer)
-    rhs_outer_size = isempty(rhs_outer) ? 1 : prod(rhs_ir_shape[d + 1] for d in rhs_outer)
-    contract_size = prod(lhs_ir_shape[d + 1] for d in lhs_contract)
+    # General path: batched and/or multi-contracting-dim dot_general.
+    # Canonicalize to a rank-3 batched matmul:
+    #   lhs → [batch..., free..., contract...] reshaped to [B, M, K]
+    #   rhs → [batch..., contract..., free...] reshaped to [B, K, N]
+    #   result [B, M, N] reshaped to the IR output shape, which per StableHLO
+    #   semantics is exactly [batch..., lhs_free..., rhs_free...].
+    lhs_free = [i for i in 0:(lhs_ndim - 1) if !(i in lhs_contract) && !(i in lhs_batch)]
+    rhs_free = [i for i in 0:(rhs_ndim - 1) if !(i in rhs_contract) && !(i in rhs_batch)]
+    batch_size = isempty(lhs_batch) ? 1 : prod(lhs_ir_shape[d + 1] for d in lhs_batch)
+    lhs_free_size = isempty(lhs_free) ? 1 : prod(lhs_ir_shape[d + 1] for d in lhs_free)
+    rhs_free_size = isempty(rhs_free) ? 1 : prod(rhs_ir_shape[d + 1] for d in rhs_free)
+    contract_size =
+        isempty(lhs_contract) ? 1 : prod(lhs_ir_shape[d + 1] for d in lhs_contract)
 
-    # Transpose lhs: [outer_dims..., contracted_dims...]
-    lhs_perm = [lhs_outer; lhs_contract]
+    lhs_perm = [lhs_batch; lhs_free; lhs_contract]
     if lhs_perm != collect(0:(lhs_ndim - 1))
         lhs = apply_permutation(ctx.graph, lhs, lhs_perm, "$(name)_lhs_perm")
     end
-    lhs_2d = mps_reshape(ctx.graph, lhs, [lhs_outer_size, contract_size], "$(name)_lhs_2d")
+    lhs_3d = mps_reshape(
+        ctx.graph, lhs, [batch_size, lhs_free_size, contract_size], "$(name)_lhs_3d"
+    )
 
-    # Transpose rhs: [contracted_dims..., outer_dims...]
-    rhs_perm = [rhs_contract; rhs_outer]
+    rhs_perm = [rhs_batch; rhs_contract; rhs_free]
     if rhs_perm != collect(0:(rhs_ndim - 1))
         rhs = apply_permutation(ctx.graph, rhs, rhs_perm, "$(name)_rhs_perm")
     end
-    rhs_2d = mps_reshape(ctx.graph, rhs, [contract_size, rhs_outer_size], "$(name)_rhs_2d")
+    rhs_3d = mps_reshape(
+        ctx.graph, rhs, [batch_size, contract_size, rhs_free_size], "$(name)_rhs_3d"
+    )
 
-    # Matmul [outer_lhs, contract] @ [contract, outer_rhs] → [outer_lhs, outer_rhs]
-    result_2d = Metal.MPSGraphs.matrixMultiplicationWithPrimaryTensor(
-        ctx.graph, lhs_2d, rhs_2d, name
+    # Batched matmul [B, M, K] @ [B, K, N] → [B, M, N]
+    result_3d = Metal.MPSGraphs.matrixMultiplicationWithPrimaryTensor(
+        ctx.graph, lhs_3d, rhs_3d, name
     )
 
     # Reshape result to output IR shape
     result = if isempty(out_ir_shape)
-        Metal.MPSGraphs.identityWithTensor(ctx.graph, result_2d, "$(name)_scalar")
-    elseif out_ir_shape == [lhs_outer_size, rhs_outer_size]
-        result_2d
+        Metal.MPSGraphs.identityWithTensor(ctx.graph, result_3d, "$(name)_scalar")
+    elseif out_ir_shape == [batch_size, lhs_free_size, rhs_free_size]
+        result_3d
     else
-        mps_reshape(ctx.graph, result_2d, out_ir_shape, "$(name)_out_reshape")
+        mps_reshape(ctx.graph, result_3d, out_ir_shape, "$(name)_out_reshape")
     end
     return ctx.value_map[IR.result(op, 1)] = result
 end
@@ -449,12 +573,20 @@ function handle_broadcast_in_dim(ctx, op)
         # reshape the input so MPSGraph's numpy-style broadcasting works correctly.
         # E.g., bias [4] with dims=[1] and out=[1,4,8,8] → reshape to [1,4,1,1]
         #
-        # When broadcast_dims is non-monotonic (e.g., [4,2,1,0] from nearest upsample
-        # after a conv whose output layout differs from the placeholder layout), we must
-        # first TRANSPOSE the input so its dimensions are ordered from lowest to highest
-        # output position before inserting singleton dims via reshape.
+        # When broadcast_dims is non-monotonic (e.g., [4,2,1,0] from nearest upsample,
+        # or a full permutation like [5,4,3,2,1,0] from groupnorm scale application),
+        # we must first TRANSPOSE the input so its dimensions are ordered from lowest
+        # to highest output position before inserting singleton dims via reshape.
         # Without this, reshape just reinterprets memory without reordering data.
-        if broadcast_dims !== nothing && length(broadcast_dims) < length(out_shape)
+        # This applies to same-rank permuted broadcasts too, not only rank-expanding
+        # ones. The intermediate sizes come from the INPUT shape (a size-1 input dim
+        # may broadcast up to a larger output dim).
+        is_identity_mapping =
+            broadcast_dims !== nothing &&
+            length(broadcast_dims) == length(out_shape) &&
+            broadcast_dims == collect(0:(length(out_shape) - 1))
+        if broadcast_dims !== nothing && !isempty(broadcast_dims) && !is_identity_mapping
+            in_shape, _ = get_type_info(IR.operand(op, 1))
             # Sort broadcast_dims and get the permutation that would sort them.
             # sorted_indices[k] = 1-indexed position in broadcast_dims of the k-th smallest value.
             sorted_indices = sortperm(broadcast_dims)       # 1-indexed
@@ -468,8 +600,8 @@ function handle_broadcast_in_dim(ctx, op)
             end
             # Build intermediate shape with singletons at positions not in broadcast_dims.
             intermediate_shape = ones(Int, length(out_shape))
-            for (new_input_dim, output_dim) in enumerate(sorted_broadcast_dims)
-                intermediate_shape[output_dim + 1] = out_shape[output_dim + 1]
+            for (k, output_dim) in enumerate(sorted_broadcast_dims)
+                intermediate_shape[output_dim + 1] = in_shape[sorted_indices[k]]
             end
             input_tensor = mps_reshape(
                 ctx.graph,
@@ -796,6 +928,40 @@ function handle_scatter(ctx, op)
     return ctx.value_map[IR.result(op, 1)] = result
 end
 
+"""
+    zero_stuff_spatial(graph, tensor, shape, factors, mps_dtype, name)
+
+Insert `factor - 1` zeros between elements along each spatial dimension
+(positions 2:end of `shape`, IR convention, batch/feature leading). This is
+StableHLO `lhs_dilation` (the input dilation of a transposed convolution):
+size d becomes (d - 1) * factor + 1. Implemented as reshape → concat-zeros →
+reshape → trim, per dilated dim. Returns (tensor, new_shape).
+"""
+function zero_stuff_spatial(
+    graph, tensor, shape::Vector{Int}, factors::Vector{Int}, mps_dtype, name::String
+)
+    cur = copy(shape)
+    result = tensor
+    for (k, s) in enumerate(factors)
+        s == 1 && continue
+        dim = 1 + k  # 0-indexed position of this spatial dim (after batch, feature)
+        d = cur[dim + 1]
+        pre = cur[1:dim]
+        post = cur[(dim + 2):end]
+        r1 = mps_reshape(graph, result, [pre; d; 1; post], "$(name)_zs$(k)_r1")
+        zero_scalar = Metal.MPSGraphs.constantWithScalar(graph, 0.0, mps_dtype)
+        zeros_t = Metal.MPSGraphs.broadcastTensor(
+            graph, zero_scalar, convert(Metal.MPS.MPSShape, [pre; d; s - 1; post])
+        )
+        cat_t = mps_concatenate(graph, [r1, zeros_t], dim + 1, "$(name)_zs$(k)_cat")
+        r2 = mps_reshape(graph, cat_t, [pre; d * s; post], "$(name)_zs$(k)_r2")
+        new_d = (d - 1) * s + 1
+        result = mps_slice_dim(graph, r2, dim, 0, new_d, "$(name)_zs$(k)_trim")
+        cur = [pre; new_d; post]
+    end
+    return result, cur
+end
+
 function handle_convolution(ctx, op)
     lhs = ctx.value_map[IR.operand(op, 1)]  # input
     rhs = ctx.value_map[IR.operand(op, 2)]  # weights
@@ -937,14 +1103,49 @@ function handle_convolution(ctx, op)
     fgc_attr = IR.getattr(op, "feature_group_count")
     groups = fgc_attr !== nothing ? Int(Int64(fgc_attr)) : 1
 
+    # lhs_dilation (input dilation — the transposed-convolution zero stuffing)
+    lhs_dilation_attr = IR.getattr(op, "lhs_dilation")
+    lhs_dilation = if lhs_dilation_attr !== nothing
+        [Int64(lhs_dilation_attr[i]) for i in 0:(length(lhs_dilation_attr) - 1)]
+    else
+        Int[]
+    end
+
+    # window_reversal is not implemented — refuse rather than compute silently
+    # wrong results (XLA only emits it in some gradient formulations).
+    wrev_attr = IR.getattr(op, "window_reversal")
+    if wrev_attr !== nothing
+        n_wrev = length(wrev_attr)
+        for i in 0:(n_wrev - 1)
+            if Bool(wrev_attr[i])
+                error("stablehlo.convolution with window_reversal=true is not supported")
+            end
+        end
+    end
+
     # Get shapes for rank
-    lhs_shape, _ = get_type_info(IR.operand(op, 1))
+    lhs_shape, in_eltype = get_type_info(IR.operand(op, 1))
     rank = length(lhs_shape)
     n_spatial = length(dim_nums.input_spatial)
     name = "conv_$(ctx.op_count)"
 
     if n_spatial != 2 && n_spatial != 3
         error("Only 2D and 3D convolution supported, got $n_spatial spatial dims")
+    end
+
+    # Normalize the kernel to [O, I, spatial...] (OIHW/OIDHW) explicitly from
+    # its dimension numbers, with spatial dims in the conv's spatial order.
+    # This handles regular kernels, transposed-conv kernels ([i, o, ...]), and
+    # the activation-as-kernel layouts of Enzyme/XLA weight-gradient convs
+    # uniformly — no layout-enum guessing.
+    # kernel_spatial is already ordered by spatial index label — the same order
+    # used for conv_spatial_indices below.
+    kernel_perm = Int[dim_nums.kernel_output, dim_nums.kernel_input]
+    append!(kernel_perm, dim_nums.kernel_spatial)
+    weights = if kernel_perm == collect(0:(rank - 1))
+        rhs
+    else
+        apply_permutation(ctx.graph, rhs, kernel_perm, "$(name)_w_oi")
     end
 
     # Tensors in MPSGraph are already in IR (row-major) convention because
@@ -990,31 +1191,22 @@ function handle_convolution(ctx, op)
             dim_nums.output_spatial_indices == conv_spatial_indices
         )
 
-        is_oihw = dim_nums.kernel_output == 0 && dim_nums.kernel_input == 1
-        weights_layout = if is_oihw
-            Metal.MPSGraphs.MPSGraphTensorNamedDataLayoutOIHW
-        else
-            is_hwio =
-                length(dim_nums.kernel_spatial) >= 2 &&
-                dim_nums.kernel_spatial[1] == 0 &&
-                dim_nums.kernel_spatial[2] == 1
-            if is_hwio
-                Metal.MPSGraphs.MPSGraphTensorNamedDataLayoutHWIO
-            else
-                @warn "Unknown conv2d weights layout, defaulting to OIHW" dim_nums
-                Metal.MPSGraphs.MPSGraphTensorNamedDataLayoutOIHW
-            end
-        end
+        # Kernel is pre-permuted to [O, I, spatial...] above
+        weights_layout = Metal.MPSGraphs.MPSGraphTensorNamedDataLayoutOIHW
 
         # Remap strides/padding/dilation from input spatial ordering to conv spatial ordering
         # IR strides are ordered by input spatial positions: strides[k] for input_spatial_indices[k]
         stride_map = Dict{Int,Int}()
         dil_map = Dict{Int,Int}()
+        ldil_map = Dict{Int,Int}()
         pad_map = Dict{Int,Any}()
+        size_map = Dict{Int,Int}()
         for (k, idx) in enumerate(dim_nums.input_spatial_indices)
             stride_map[idx] = k <= length(strides) ? strides[k] : 1
             dil_map[idx] = k <= length(rhs_dilation) ? rhs_dilation[k] : 1
+            ldil_map[idx] = k <= length(lhs_dilation) ? lhs_dilation[k] : 1
             pad_map[idx] = k <= length(padding) ? padding[k] : [0, 0]
+            size_map[idx] = lhs_shape[dim_nums.input_spatial[k] + 1]
         end
         stride_h = get(stride_map, conv_spatial_indices[1], 1)
         stride_w = get(stride_map, conv_spatial_indices[2], 1)
@@ -1022,6 +1214,24 @@ function handle_convolution(ctx, op)
         dil_w = get(dil_map, conv_spatial_indices[2], 1)
         pad_h = get(pad_map, conv_spatial_indices[1], [0, 0])
         pad_w = get(pad_map, conv_spatial_indices[2], [0, 0])
+
+        # Input dilation (transposed conv): zero-stuff the NCHW input
+        ldil_factors = [get(ldil_map, i, 1) for i in conv_spatial_indices]
+        if any(>(1), ldil_factors)
+            nchw_shape = [
+                lhs_shape[dim_nums.input_batch + 1],
+                lhs_shape[dim_nums.input_feature + 1],
+                [size_map[i] for i in conv_spatial_indices]...,
+            ]
+            conv_input, _ = zero_stuff_spatial(
+                ctx.graph,
+                conv_input,
+                nchw_shape,
+                ldil_factors,
+                julia_to_mps_dtype(in_eltype),
+                name,
+            )
+        end
 
         desc = mps_create_conv2d_descriptor(;
             stride_x=stride_w,
@@ -1036,7 +1246,7 @@ function handle_convolution(ctx, op)
             data_layout=Metal.MPSGraphs.MPSGraphTensorNamedDataLayoutNCHW,
             weights_layout=weights_layout,
         )
-        conv_result = mps_convolution2d(ctx.graph, conv_input, rhs, desc, name)
+        conv_result = mps_convolution2d(ctx.graph, conv_input, weights, desc, name)
 
         if needs_output_transpose
             perm = compute_layout_permutation(
@@ -1087,30 +1297,21 @@ function handle_convolution(ctx, op)
             dim_nums.output_spatial_indices == conv_spatial_indices
         )
 
-        is_oidhw = dim_nums.kernel_output == 0 && dim_nums.kernel_input == 1
-        weights_layout = if is_oidhw
-            Metal.MPSGraphs.MPSGraphTensorNamedDataLayoutOIDHW
-        else
-            is_dhwio =
-                length(dim_nums.kernel_spatial) >= 3 &&
-                dim_nums.kernel_spatial[1] == 0 &&
-                dim_nums.kernel_spatial[2] == 1
-            if is_dhwio
-                Metal.MPSGraphs.MPSGraphTensorNamedDataLayoutDHWIO
-            else
-                @warn "Unknown conv3d weights layout, defaulting to OIDHW" dim_nums
-                Metal.MPSGraphs.MPSGraphTensorNamedDataLayoutOIDHW
-            end
-        end
+        # Kernel is pre-permuted to [O, I, spatial...] above
+        weights_layout = Metal.MPSGraphs.MPSGraphTensorNamedDataLayoutOIDHW
 
         # Remap strides/padding/dilation from input spatial ordering to conv spatial ordering
         stride_map = Dict{Int,Int}()
         dil_map = Dict{Int,Int}()
+        ldil_map = Dict{Int,Int}()
         pad_map = Dict{Int,Any}()
+        size_map = Dict{Int,Int}()
         for (k, idx) in enumerate(dim_nums.input_spatial_indices)
             stride_map[idx] = k <= length(strides) ? strides[k] : 1
             dil_map[idx] = k <= length(rhs_dilation) ? rhs_dilation[k] : 1
+            ldil_map[idx] = k <= length(lhs_dilation) ? lhs_dilation[k] : 1
             pad_map[idx] = k <= length(padding) ? padding[k] : [0, 0]
+            size_map[idx] = lhs_shape[dim_nums.input_spatial[k] + 1]
         end
         stride_d = get(stride_map, conv_spatial_indices[1], 1)
         stride_h = get(stride_map, conv_spatial_indices[2], 1)
@@ -1121,6 +1322,24 @@ function handle_convolution(ctx, op)
         pad_d = get(pad_map, conv_spatial_indices[1], [0, 0])
         pad_h = get(pad_map, conv_spatial_indices[2], [0, 0])
         pad_w = get(pad_map, conv_spatial_indices[3], [0, 0])
+
+        # Input dilation (transposed conv): zero-stuff the NCDHW input
+        ldil_factors = [get(ldil_map, i, 1) for i in conv_spatial_indices]
+        if any(>(1), ldil_factors)
+            ncdhw_shape = [
+                lhs_shape[dim_nums.input_batch + 1],
+                lhs_shape[dim_nums.input_feature + 1],
+                [size_map[i] for i in conv_spatial_indices]...,
+            ]
+            conv_input, _ = zero_stuff_spatial(
+                ctx.graph,
+                conv_input,
+                ncdhw_shape,
+                ldil_factors,
+                julia_to_mps_dtype(in_eltype),
+                name,
+            )
+        end
 
         desc = mps_create_conv3d_descriptor(;
             stride_x=stride_w,
@@ -1140,7 +1359,7 @@ function handle_convolution(ctx, op)
             weights_layout=weights_layout,
         )
 
-        conv_result = mps_convolution3d(ctx.graph, conv_input, rhs, desc, name)
+        conv_result = mps_convolution3d(ctx.graph, conv_input, weights, desc, name)
 
         if needs_output_transpose
             perm = compute_layout_permutation(
@@ -1161,6 +1380,264 @@ function handle_convolution(ctx, op)
 
     # Conv result is already in IR convention — use directly
     return ctx.value_map[IR.result(op, 1)] = conv_result
+end
+
+"""
+Collect the non-return stablehlo ops of region `region_idx` of `op`.
+Returns a Vector of (name, operation) tuples.
+"""
+function region_body_ops(op, region_idx::Int)
+    ops = Tuple{String,IR.Operation}[]
+    IR.nregions(op) >= region_idx || return ops
+    region = IR.region(op, region_idx)
+    block = first(region)
+    for bop in block
+        n = IR.name(bop)
+        if startswith(n, "stablehlo.") && n != "stablehlo.return"
+            push!(ops, (n, bop))
+        end
+    end
+    return ops
+end
+
+"""
+    handle_select_and_scatter(ctx, op)
+
+Translate `stablehlo.select_and_scatter` to MPSGraph. Only the max-pooling
+backward pattern is supported: a select region containing a single GE/GT
+compare and a scatter region containing a single add (this is exactly what XLA
+autodiff emits for the gradient of reduce_window-max, with init value 0).
+
+Operands: (1) the original pooling input, (2) the incoming gradient with the
+pooled output's shape, (3) the scalar init value.
+
+Rank 4 maps to one maxPooling2DGradient. Rank 5 mirrors handle_reduce_window's
+sequential 2D decomposition: the forward pool is rebuilt to obtain the
+intermediate tensor, then the two 2D pooling gradients are chained in reverse
+order (graph-level CSE dedupes the rebuilt forward against the actual forward
+pass when both are present).
+"""
+function handle_select_and_scatter(ctx, op)
+    # Validate the select region: single GE/GT compare
+    select_ops = region_body_ops(op, 1)
+    if length(select_ops) != 1 || select_ops[1][1] != "stablehlo.compare"
+        error(
+            "Unsupported stablehlo.select_and_scatter: select region must contain " *
+            "exactly one stablehlo.compare (max-pooling backward pattern), got: " *
+            join(first.(select_ops), ", "),
+        )
+    end
+    dir_attr = IR.getattr(select_ops[1][2], "comparison_direction")
+    direction = String(API.stablehloComparisonDirectionAttrGetValue(dir_attr))
+    if direction != "GE" && direction != "GT"
+        error(
+            "Unsupported stablehlo.select_and_scatter: compare direction $direction " *
+            "(expected GE/GT for max-pooling backward)",
+        )
+    end
+    # Validate the scatter region: single add
+    scatter_ops = region_body_ops(op, 2)
+    if length(scatter_ops) != 1 || scatter_ops[1][1] != "stablehlo.add"
+        error(
+            "Unsupported stablehlo.select_and_scatter: scatter region must contain " *
+            "exactly one stablehlo.add, got: " *
+            join(first.(scatter_ops), ", "),
+        )
+    end
+
+    # Window attributes (same encoding as reduce_window)
+    window_dims_attr = IR.getattr(op, "window_dimensions")
+    window_dims = if window_dims_attr !== nothing
+        [Int64(window_dims_attr[i]) for i in 0:(length(window_dims_attr) - 1)]
+    else
+        Int[]
+    end
+    window_strides_attr = IR.getattr(op, "window_strides")
+    window_strides = if window_strides_attr !== nothing
+        [Int64(window_strides_attr[i]) for i in 0:(length(window_strides_attr) - 1)]
+    else
+        Int[]
+    end
+
+    operand = ctx.value_map[IR.operand(op, 1)]   # original pooling input
+    source = ctx.value_map[IR.operand(op, 2)]    # incoming gradient
+    ir_input_shape, _ = get_type_info(IR.operand(op, 1))
+    ir_source_shape, _ = get_type_info(IR.operand(op, 2))
+    rank = length(ir_input_shape)
+
+    pad_attr = IR.getattr(op, "padding")
+    window_padding = if pad_attr !== nothing
+        [
+            (
+                Int(API.mlirDenseElementsAttrGetInt64Value(pad_attr, Int64(2 * (i - 1)))),
+                Int(
+                    API.mlirDenseElementsAttrGetInt64Value(
+                        pad_attr, Int64(2 * (i - 1) + 1)
+                    ),
+                ),
+            ) for i in 1:rank
+        ]
+    else
+        [(0, 0) for _ in 1:rank]
+    end
+
+    name = "poolgrad_$(ctx.op_count)"
+    spatial_pos = [i for i in 1:length(window_dims) if window_dims[i] > 1]  # 1-indexed
+    nonspatial_pos = [i for i in 1:length(window_dims) if window_dims[i] == 1]
+
+    result = if rank == 4
+        if length(spatial_pos) != 2
+            error(
+                "Expected exactly 2 spatial dims in 2D pooling gradient, got $(length(spatial_pos)) from window_dimensions: $window_dims",
+            )
+        end
+        is_nchw_pool = spatial_pos == [3, 4]
+        is_nhwc_pool = spatial_pos == [2, 3]
+
+        grad_operand = operand
+        grad_source = source
+        perm_src_2d = Int[]
+        if is_nchw_pool || is_nhwc_pool
+            sp = spatial_pos
+            data_layout = if is_nchw_pool
+                Metal.MPSGraphs.MPSGraphTensorNamedDataLayoutNCHW
+            else
+                Metal.MPSGraphs.MPSGraphTensorNamedDataLayoutNHWC
+            end
+        else
+            # Non-standard layout: transpose both tensors to NCHW
+            perm_src_2d = [nonspatial_pos; spatial_pos]
+            perm = [p - 1 for p in perm_src_2d]
+            grad_operand = apply_permutation(ctx.graph, operand, perm, "$(name)_x_to_nchw")
+            grad_source = apply_permutation(ctx.graph, source, perm, "$(name)_g_to_nchw")
+            sp = spatial_pos
+            data_layout = Metal.MPSGraphs.MPSGraphTensorNamedDataLayoutNCHW
+        end
+
+        kernel_h = window_dims[sp[1]]
+        kernel_w = window_dims[sp[2]]
+        stride_h = sp[1] <= length(window_strides) ? window_strides[sp[1]] : kernel_h
+        stride_w = sp[2] <= length(window_strides) ? window_strides[sp[2]] : kernel_w
+        desc2d = mps_create_pooling2d_descriptor(;
+            kernel_h=kernel_h,
+            kernel_w=kernel_w,
+            stride_x=stride_w,
+            stride_y=stride_h,
+            padding_top=window_padding[sp[1]][1],
+            padding_bottom=window_padding[sp[1]][2],
+            padding_left=window_padding[sp[2]][1],
+            padding_right=window_padding[sp[2]][2],
+            data_layout=data_layout,
+        )
+        r2d = mps_max_pooling2d_gradient(ctx.graph, grad_source, grad_operand, desc2d, name)
+
+        if !is_nchw_pool && !is_nhwc_pool
+            inv_perm = zeros(Int, rank)
+            for (dst, src) in enumerate(perm_src_2d)
+                inv_perm[src] = dst - 1
+            end
+            r2d = apply_permutation(ctx.graph, r2d, inv_perm, "$(name)_out_from_nchw")
+        end
+        r2d
+
+    elseif rank == 5
+        if length(spatial_pos) != 3
+            error(
+                "Expected exactly 3 spatial dims in 3D pooling gradient, got $(length(spatial_pos)) from window_dimensions: $window_dims",
+            )
+        end
+
+        # Normalize both tensors to NCDHW ordering
+        is_ncdhw_pool = spatial_pos == [3, 4, 5]
+        x_nc = operand
+        g_nc = source
+        perm_src_3d = Int[]
+        if !is_ncdhw_pool
+            perm_src_3d = [nonspatial_pos; spatial_pos]
+            perm = [p - 1 for p in perm_src_3d]
+            x_nc = apply_permutation(ctx.graph, operand, perm, "$(name)_x_to_ncdhw")
+            g_nc = apply_permutation(ctx.graph, source, perm, "$(name)_g_to_ncdhw")
+        end
+
+        sp = spatial_pos
+        N = ir_input_shape[nonspatial_pos[1]]
+        C = ir_input_shape[nonspatial_pos[2]]
+        d0 = ir_input_shape[sp[1]]
+        d1 = ir_input_shape[sp[2]]
+        d2 = ir_input_shape[sp[3]]
+
+        kernel_d = window_dims[sp[1]]
+        kernel_h = window_dims[sp[2]]
+        kernel_w = window_dims[sp[3]]
+        stride_d = sp[1] <= length(window_strides) ? window_strides[sp[1]] : kernel_d
+        stride_h = sp[2] <= length(window_strides) ? window_strides[sp[2]] : kernel_h
+        stride_w = sp[3] <= length(window_strides) ? window_strides[sp[3]] : kernel_w
+        pad_front, pad_back = window_padding[sp[1]]
+        pad_top, pad_bottom = window_padding[sp[2]]
+        pad_left, pad_right = window_padding[sp[3]]
+
+        d0p = (d0 + pad_front + pad_back - kernel_d) ÷ stride_d + 1
+        d1p = (d1 + pad_top + pad_bottom - kernel_h) ÷ stride_h + 1
+        d2p = (d2 + pad_left + pad_right - kernel_w) ÷ stride_w + 1
+
+        desc_hw = mps_create_pooling2d_descriptor(;
+            kernel_h=kernel_h,
+            kernel_w=kernel_w,
+            stride_x=stride_w,
+            stride_y=stride_h,
+            padding_top=pad_top,
+            padding_bottom=pad_bottom,
+            padding_left=pad_left,
+            padding_right=pad_right,
+            data_layout=Metal.MPSGraphs.MPSGraphTensorNamedDataLayoutNCHW,
+        )
+        desc_d = mps_create_pooling2d_descriptor(;
+            kernel_h=kernel_d,
+            kernel_w=1,
+            stride_x=1,
+            stride_y=stride_d,
+            padding_top=pad_front,
+            padding_bottom=pad_back,
+            padding_left=0,
+            padding_right=0,
+            data_layout=Metal.MPSGraphs.MPSGraphTensorNamedDataLayoutNCHW,
+        )
+
+        # Rebuild forward step 1 to get the intermediate pooled tensor
+        r1 = mps_reshape(ctx.graph, x_nc, [N * C * d0, 1, d1, d2], "$(name)_fr1")
+        y1 = mps_max_pooling2d(ctx.graph, r1, desc_hw, "$(name)_fp1")
+        # z = y1 with d0 innermost: [N*C*d1p*d2p, 1, d0, 1]
+        z = mps_reshape(ctx.graph, y1, [N, C, d0, d1p, d2p], "$(name)_fr2")
+        z = apply_permutation(ctx.graph, z, [0, 1, 3, 4, 2], "$(name)_ft")
+        z = mps_reshape(ctx.graph, z, [N * C * d1p * d2p, 1, d0, 1], "$(name)_fr3")
+
+        # Backward step 1: gradient through the d0 pool
+        g = apply_permutation(ctx.graph, g_nc, [0, 1, 3, 4, 2], "$(name)_gt1")
+        g = mps_reshape(ctx.graph, g, [N * C * d1p * d2p, 1, d0p, 1], "$(name)_gr1")
+        g1 = mps_max_pooling2d_gradient(ctx.graph, g, z, desc_d, "$(name)_bp1")
+        # g1: [N*C*d1p*d2p, 1, d0, 1] → [N, C, d0, d1p, d2p]
+        g1 = mps_reshape(ctx.graph, g1, [N, C, d1p, d2p, d0], "$(name)_gr2")
+        g1 = apply_permutation(ctx.graph, g1, [0, 1, 4, 2, 3], "$(name)_gt2")
+        # Backward step 2: gradient through the (d1, d2) pool
+        g1 = mps_reshape(ctx.graph, g1, [N * C * d0, 1, d1p, d2p], "$(name)_gr3")
+        gx = mps_max_pooling2d_gradient(ctx.graph, g1, r1, desc_hw, "$(name)_bp2")
+        gx = mps_reshape(ctx.graph, gx, [N, C, d0, d1, d2], "$(name)_gr4")
+
+        if !is_ncdhw_pool
+            inv_perm = zeros(Int, rank)
+            for (dst, src) in enumerate(perm_src_3d)
+                inv_perm[src] = dst - 1
+            end
+            gx = apply_permutation(ctx.graph, gx, inv_perm, "$(name)_out_from_ncdhw")
+        end
+        gx
+    else
+        error(
+            "select_and_scatter only supported for rank 4 (2D pooling backward) and rank 5 (3D pooling backward), got rank $rank",
+        )
+    end
+
+    return ctx.value_map[IR.result(op, 1)] = result
 end
 
 function handle_reduce_window(ctx, op)
@@ -1492,8 +1969,16 @@ function compile_mlir_module(mod)
         ir_shape, dtype = get_type_info(arg)
         mps_dtype = julia_to_mps_dtype(dtype)
 
-        # Placeholder uses Julia shape (reversed from IR for 2D+)
-        julia_shape = length(ir_shape) >= 2 ? reverse(ir_shape) : ir_shape
+        # Placeholder uses Julia shape (reversed from IR for 2D+). MPSGraph has
+        # no true rank-0 tensors — represent scalars as shape [1]; elementwise
+        # ops broadcast [1] correctly and reshapes of 1-element tensors are free.
+        julia_shape = if isempty(ir_shape)
+            [1]
+        elseif length(ir_shape) >= 2
+            reverse(ir_shape)
+        else
+            ir_shape
+        end
 
         placeholder = Metal.MPSGraphs.placeholderTensor(
             ctx.graph, julia_shape, mps_dtype, "arg_$i"
@@ -1532,6 +2017,18 @@ function compile_mlir_module(mod)
             handle_divide(ctx, op)
         elseif op_name == "stablehlo.maximum"
             handle_maximum(ctx, op)
+        elseif op_name == "stablehlo.minimum"
+            handle_minimum(ctx, op)
+        elseif op_name == "stablehlo.power"
+            handle_power(ctx, op)
+        elseif op_name == "stablehlo.floor"
+            handle_floor(ctx, op)
+        elseif op_name == "stablehlo.gather"
+            handle_gather(ctx, op)
+        elseif op_name == "stablehlo.compare"
+            handle_compare(ctx, op)
+        elseif op_name == "stablehlo.select"
+            handle_select(ctx, op)
         elseif op_name == "stablehlo.negate"
             handle_negate(ctx, op)
         elseif op_name == "stablehlo.exponential" || op_name == "stablehlo.exp"
@@ -1576,6 +2073,8 @@ function compile_mlir_module(mod)
             handle_reduce(ctx, op)
         elseif op_name == "stablehlo.reduce_window"
             handle_reduce_window(ctx, op)
+        elseif op_name == "stablehlo.select_and_scatter"
+            handle_select_and_scatter(ctx, op)
         else
             error("Unsupported StableHLO op: $op_name")
         end

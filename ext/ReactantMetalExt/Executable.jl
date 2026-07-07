@@ -564,7 +564,9 @@ function _loaded_exec_execute(
         ir_shape = [Int(unsafe_load(unsafe_load(meta.input_shapes, k), j)) for j in 1:rank]
         input_dtype = pjrt_type_to_julia(unsafe_load(meta.input_dtypes, k))
         mps_dtype = julia_to_mps_dtype(input_dtype)
-        mps_shape = convert(Metal.MPS.MPSShape, ir_shape)
+        # Rank-0 scalars are represented as shape-[1] tensors (placeholders are
+        # created that way in the walker — MPSGraph has no true rank-0 tensors).
+        mps_shape = convert(Metal.MPS.MPSShape, isempty(ir_shape) ? [1] : ir_shape)
         ph = Metal.MPSGraphs.MPSGraphTensor(
             ObjC_id{Metal.MPSGraphs.MPSGraphTensor}(
                 unsafe_load(meta.input_placeholder_ids, k)
