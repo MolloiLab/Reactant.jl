@@ -557,7 +557,9 @@ function _loaded_exec_execute(
     end
 
     # Build feeds dictionary from C struct metadata
+    dev = Metal.device()
     feeds = Dict{Metal.MPSGraphs.MPSGraphTensor,Metal.MPSGraphs.MPSGraphTensorData}()
+    staging_bufs = Metal.MTL.MTLBuffer[]  # keep 64→32-bit staging buffers alive
     for k in 1:Int(meta.n_inputs)
         # Read shape from C arrays (stored as IR/MLIR order)
         rank = Int(unsafe_load(meta.input_shape_ranks, k))
@@ -572,7 +574,22 @@ function _loaded_exec_execute(
                 unsafe_load(meta.input_placeholder_ids, k)
             ),
         )
-        feeds[ph] = Metal.MPSGraphs.MPSGraphTensorData(input_bufs[k], mps_shape, mps_dtype)
+        feed_buf = input_bufs[k]
+        if input_dtype != mps_dtype
+            # 64-bit buffer feeding a downcast (F32/I32) placeholder: the PJRT
+            # buffer keeps the original 8-byte layout, so convert into a 4-byte
+            # staging buffer instead of reinterpreting the raw bytes.
+            n = max(1, prod(ir_shape))
+            src = unsafe_wrap(Array, Ptr{input_dtype}(contents(feed_buf)), n)
+            staged = Metal.alloc(dev, n * sizeof(mps_dtype); storage=Metal.SharedStorage)
+            dst = unsafe_wrap(Array, Ptr{mps_dtype}(contents(staged)), n)
+            @inbounds for j in 1:n
+                dst[j] = convert(mps_dtype, src[j])
+            end
+            push!(staging_bufs, staged)
+            feed_buf = staged
+        end
+        feeds[ph] = Metal.MPSGraphs.MPSGraphTensorData(feed_buf, mps_shape, mps_dtype)
     end
 
     # Add constant feeds (from frozen MTLBuffers + stored shape/dtype)
@@ -608,10 +625,10 @@ function _loaded_exec_execute(
     # Run MPSGraph
     feeds_ns = NSDictionary(feeds)
     targets_ns = NSArray(output_tensors)
-    dev = Metal.device()
     queue = Metal.global_queue(dev)
     results = Metal.MPSGraphs.run(graph, queue, feeds_ns, targets_ns)
     Metal.synchronize()
+    foreach(Metal.free, staging_bufs)
 
     # Extract output data from MPSGraph results into MTLBuffer-backed buffer handles
     outlist_outer = Reactant.unsafe_load_field(args, Val{:output_lists}())
@@ -630,16 +647,33 @@ function _loaded_exec_execute(
             ]
             out_dtype = pjrt_type_to_julia(unsafe_load(meta.output_dtypes, i))
             mps_dtype_jl = julia_to_mps_dtype(out_dtype)
-            out_pjrt_type = julia_type_to_pjrt(mps_dtype_jl)
-            out_nbytes = max(1, prod(out_shape) * sizeof(mps_dtype_jl))
+            n_elems = max(1, prod(out_shape))
+            export_nbytes = n_elems * sizeof(mps_dtype_jl)
 
-            out_buf = Metal.alloc(dev, out_nbytes; storage=Metal.SharedStorage)
+            export_buf = Metal.alloc(dev, export_nbytes; storage=Metal.SharedStorage)
             cmdbuf = Metal.MTL.MTLCommandBuffer(queue) do cmdbuf
                 return Metal.MPS.exportDataWithCommandBuffer(
-                    ndarray, cmdbuf, out_buf, mps_dtype_jl, UInt(0)
+                    ndarray, cmdbuf, export_buf, mps_dtype_jl, UInt(0)
                 )
             end
             Metal.MTL.wait_completed(cmdbuf)
+
+            # The PJRT-visible buffer must keep the declared (possibly 64-bit)
+            # element type: widen the 32-bit MPS export back if it was downcast.
+            out_buf, out_pjrt_type = if out_dtype == mps_dtype_jl
+                export_buf, julia_type_to_pjrt(mps_dtype_jl)
+            else
+                wide_buf = Metal.alloc(
+                    dev, n_elems * sizeof(out_dtype); storage=Metal.SharedStorage
+                )
+                src = unsafe_wrap(Array, Ptr{mps_dtype_jl}(contents(export_buf)), n_elems)
+                dst = unsafe_wrap(Array, Ptr{out_dtype}(contents(wide_buf)), n_elems)
+                @inbounds for j in 1:n_elems
+                    dst[j] = convert(out_dtype, src[j])
+                end
+                Metal.free(export_buf)
+                wide_buf, julia_type_to_pjrt(out_dtype)
+            end
 
             # Retain output buffer + wrap in a malloc'd MetalBufferMeta handle
             ObjC = Metal.MTL.ObjectiveC
